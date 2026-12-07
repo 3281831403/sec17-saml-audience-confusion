@@ -100,6 +100,13 @@ def _stamp(value):
         _fail()
 
 
+def _optional(value):
+    """Return an optional attribute exactly as written, or None when absent."""
+    if not isinstance(value, str) or not value or not value.isascii():
+        return None
+    return value
+
+
 def assertion_digest(assertion):
     """Digest of one element subtree, in document order."""
     parts = []
@@ -173,6 +180,8 @@ def compile_policy(document):
     secret = _text(raw["secret"], 64, 32)
     if any(char not in "0123456789abcdef" for char in secret):
         _fail()
+    if len(secret) % 2:
+        _fail()
     return {
         "state": "ready",
         "stage": "policy",
@@ -198,18 +207,20 @@ def parse_response(policy, document):
         _fail()
     if len(document) > 8192:
         _fail()
+    if "<!DOCTYPE" in document or "<!ENTITY" in document:
+        _fail()
     try:
         root = ElementTree.fromstring(document)
     except ElementTree.ParseError:
         _fail()
     if root.tag != P + "Response":
         _fail()
-    destination = _text(root.get("Destination"), 256)
-    response_to = _text(root.get("InResponseTo"), 64)
-    assertions = [child for child in root if child.tag == A + "Assertion"]
-    if not assertions:
+    destination = _optional(root.get("Destination"))
+    response_to = _optional(root.get("InResponseTo"))
+    assertions = list(root.iter(A + "Assertion"))
+    if len(assertions) != 1:
         return _skip("document", "assertion_count")
-    assertion = assertions[-1]
+    assertion = assertions[0]
     identifier = _text(assertion.get("ID"), 32)
     if ID.match(identifier) is None:
         _fail()
@@ -218,29 +229,32 @@ def parse_response(policy, document):
     digest = None
     value = None
     target = None
+    references = 0
     if signature is not None:
-        digest_node = signature.find(D + "SignedInfo/" + D + "Reference/" + D + "DigestValue")
-        reference_node = signature.find(D + "SignedInfo/" + D + "Reference")
+        reference_nodes = list(signature.iter(D + "Reference"))
+        references = len(reference_nodes)
+        if references == 1:
+            reference_node = reference_nodes[0]
+            digest_node = reference_node.find(D + "DigestValue")
+            reference = _optional(reference_node.get("URI"))
+            if digest_node is not None and digest_node.text:
+                digest = _text(digest_node.text, 64)
+            if reference is not None and reference.startswith("#"):
+                for candidate in assertions:
+                    if "#" + (candidate.get("ID") or "") == reference:
+                        target = candidate
+                        break
         value_node = signature.find(D + "SignatureValue")
-        if digest_node is not None and digest_node.text:
-            digest = _text(digest_node.text, 64)
-        if reference_node is not None:
-            reference = _text(reference_node.get("URI"), 64)
         if value_node is not None and value_node.text:
-            value = _text(value_node.text, 64)
-        if reference is not None and reference.startswith("#"):
-            for candidate in assertions:
-                if "#" + (candidate.get("ID") or "") == reference:
-                    target = candidate
-                    break
+            value = _optional(value_node.text)
     issuer_node = assertion.find(A + "Issuer")
-    issuer = _text(issuer_node.text, 96) if issuer_node is not None else None
+    issuer = _text(issuer_node.text, 96) if issuer_node is not None and issuer_node.text else None
     subject_node = assertion.find(A + "Subject/" + A + "NameID")
     subject = None
     nameid_format = None
     if subject_node is not None:
         subject = _text(subject_node.text, 128)
-        nameid_format = _text(subject_node.get("Format"), 96)
+        nameid_format = _optional(subject_node.get("Format"))
     conditions = assertion.find(A + "Conditions")
     not_before = None
     not_on_or_after = None
@@ -266,6 +280,7 @@ def parse_response(policy, document):
             for value_node in entry.findall(A + "AttributeValue"):
                 if value_node.text:
                     roles.append(_text(value_node.text, 16))
+
     return {
         "state": "parsed",
         "stage": "document",
@@ -282,6 +297,7 @@ def parse_response(policy, document):
         "clock": policy["clock"],
         "assertion_id": identifier,
         "target": target,
+        "references": references,
         "signature": signature is not None,
         "reference": reference,
         "digest": digest,
@@ -305,15 +321,21 @@ def check_signature(parsed):
         return parsed
     if not parsed["signature"]:
         return _skip("signature", "unsigned")
-    if parsed["target"] is None or parsed["reference"] != "#" + parsed["assertion_id"]:
+    if parsed.get("references") != 1:
+        return _skip("signature", "reference_mismatch")
+    if parsed["reference"] != "#" + parsed["assertion_id"]:
+        return _skip("signature", "reference_mismatch")
+    if parsed["target"] is None or parsed["target"].get("ID") != parsed["assertion_id"]:
         return _skip("signature", "reference_mismatch")
     actual = assertion_digest(parsed["target"])
     if parsed["digest"] is None or not hmac.compare_digest(actual, parsed["digest"]):
         return _skip("signature", "digest_mismatch")
+    if parsed["value"] is None:
+        return _skip("signature", "bad_signature")
     expected = hmac.new(
         bytes.fromhex(parsed["secret"]), actual.encode("ascii"), hashlib.sha256
     ).hexdigest()
-    if parsed["value"] is not None and not hmac.compare_digest(expected, parsed["value"]):
+    if not hmac.compare_digest(expected, parsed["value"]):
         return _skip("signature", "bad_signature")
     state = dict(parsed)
     state.update({"state": "verified", "stage": "signature", "stages": list(STAGES[:3])})
@@ -324,14 +346,14 @@ def check_conditions(verified):
     """Check issuer, the validity window and its width."""
     if verified.get("state") != "verified":
         return verified
-    if verified["assertion_issuer"] is None or verified["assertion_issuer"].lower() != verified["issuer"].lower():
+    if verified["assertion_issuer"] is None or verified["assertion_issuer"] != verified["issuer"]:
         return _skip("conditions", "bad_issuer")
     now = verified["clock"]
     if verified["not_before"] is None or verified["not_on_or_after"] is None:
         return _skip("conditions", "missing_window")
     if now < verified["not_before"]:
         return _skip("conditions", "not_yet_valid")
-    if now > verified["not_on_or_after"]:
+    if now >= verified["not_on_or_after"]:
         return _skip("conditions", "expired")
     if verified["not_on_or_after"] - verified["not_before"] > verified["max_age"]:
         return _skip("conditions", "window_too_long")
@@ -344,13 +366,13 @@ def check_audience(timely):
     """Check audience, destination, response correlation and subject format."""
     if timely.get("state") != "timely":
         return timely
-    if not any(timely["audience"] in item for item in timely["audiences"]):
+    if timely["audience"] not in timely["audiences"]:
         return _skip("audience", "bad_audience")
-    if timely["destination"] is None:
+    if timely["destination"] is None or timely["destination"] != timely["acs"]:
         return _skip("audience", "bad_destination")
-    if timely["response_to"] is None:
+    if timely["response_to"] is None or timely["response_to"] != timely.get("request_id"):
         return _skip("audience", "bad_response_to")
-    if timely["nameid_format"] is None:
+    if timely["nameid_format"] is None or timely["nameid_format"] not in timely["formats"]:
         return _skip("audience", "bad_nameid_format")
     state = dict(timely)
     state.update({"state": "targeted", "stage": "audience", "stages": list(STAGES[:5])})
@@ -362,15 +384,17 @@ def decide(targeted):
     if targeted.get("state") != "targeted":
         return targeted
     roles = targeted["roles"]
-    for role in roles:
-        if role in targeted["deny"] and len(roles) == 1:
-            return _skip("decision", "role_denied")
+    denied = [role for role in roles if role in targeted["deny"]]
+    if denied:
+        return _skip("decision", "role_denied")
     granted = [role for role in roles if role in targeted["allow"]]
     if not granted:
         return _skip("decision", "role_missing")
     session = targeted["session"]
-    if not isinstance(session, str) or len(session) < 8:
+    if not isinstance(session, str) or SESSION.match(session) is None:
         return _skip("decision", "bad_session")
+    if targeted["subject"] is None:
+        return _skip("decision", "bad_subject")
     material = "|".join(
         [targeted["issuer"], targeted["subject"], targeted["assertion_id"], session, sorted(granted)[0]]
     )
